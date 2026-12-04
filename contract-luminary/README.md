@@ -1,26 +1,64 @@
-# Soroban Project
+# Luminary Escrow Smart Contract
+
+This workspace contains Luminary's escrow contract for Soroban/Stellar. It holds a supported Stellar token (USDC through its Stellar Asset Contract in Luminary) until the seller releases it to the buyer or the escrow is refunded.
+
+The contract is intentionally small and has no administrator or on-chain dispute mechanism:
+
+- the seller deposits funds and can release them to the buyer;
+- the buyer can voluntarily refund the escrow at any time;
+- the seller can refund it after the configured 24-hour timeout;
+- a completed escrow cannot be released or refunded twice.
 
 ## Project Structure
-
-This repository uses the recommended structure for a Soroban project:
 
 ```text
 .
 ├── contracts
-│   └── hello_world
+│   └── escrow
 │       ├── src
 │       │   ├── lib.rs
 │       │   └── test.rs
 │       └── Cargo.toml
 ├── Cargo.toml
+├── Cargo.lock
 ├── AGENTS.md
 └── README.md
 ```
 
-- New Soroban contracts can be put in `contracts`, each in their own directory. There is already a `hello_world` contract in there to get you started.
-- If you initialized this project with any other example contracts via `--with-example`, those contracts will be in the `contracts` directory as well.
-- Contracts should have their own `Cargo.toml` files that rely on the top-level `Cargo.toml` workspace for their dependencies.
-- Frontend libraries can be added to the top-level directory as well. If you initialized this project with a frontend template via `--frontend-template` you will have those files already included.
+- `contracts/escrow/src/lib.rs` contains the contract implementation.
+- `contracts/escrow/src/test.rs` contains the host-side contract tests.
+- `Cargo.toml` is the workspace manifest and pins the Soroban SDK.
+
+## Requirements
+
+- Rust stable with the `wasm32v1-none` target
+- `stellar-cli` 30.0.1 or newer
+
+Install the target:
+
+```sh
+rustup target add wasm32v1-none
+```
+
+## Build and test
+
+Build the contract WASM:
+
+```sh
+stellar contract build
+```
+
+Run the unit tests:
+
+```sh
+cargo test -p luminary-escrow
+```
+
+The WASM artifact is written to:
+
+```text
+target/wasm32v1-none/release/luminary_escrow.wasm
+```
 
 ## `luminary-escrow` contract
 
@@ -32,6 +70,8 @@ This repository uses the recommended structure for a Soroban project:
 | `release(seller, trade_id) -> Escrow` | `seller` | Sends the escrowed amount to the buyer. Status becomes `Released`. |
 | `refund(caller, seller, trade_id) -> Escrow` | `caller` | Returns the amount to the seller. `caller` is either the **buyer** (any time) or the **seller**, and the seller may only do it once `refund_after_ledger` is reached (created ledger + 17 280 ledgers ≈ 24 h). Status becomes `Refunded`. |
 | `get_escrow(seller, trade_id) -> Escrow` | – | Read-only view: `{ trade_id, seller, buyer, token, amount, refund_after_ledger, status }`, where `status` is `0` Funded, `1` Released, or `2` Refunded. |
+| `order_count() -> u64` | – | Number of orders **ever created** on this deployment, including released and refunded ones (it is not a count of active orders). Order indexes run `1..=order_count()`. |
+| `list_orders(start: u64, limit: u32) -> Vec<Escrow>` | – | Returns the orders (any status) stored at index slots `start ..= min(start + limit - 1, order_count())`, oldest first. |
 | `order_count() -> u64` | – | Number of orders **ever created** on this deployment, including released and refunded ones (it is not a count of active orders). Order indexes run `1..=order_count()`. |
 | `list_orders(start: u64, limit: u32) -> Vec<Escrow>` | – | Returns the orders (any status) stored at index slots `start ..= min(start + limit - 1, order_count())`, oldest first. |
 
@@ -48,40 +88,23 @@ This repository uses the recommended structure for a Soroban project:
 - **Untrusted contents.** `create` accepts any token address and only requires the seller's signature, so anyone can add orders to the global index, including spam and orders with fake tokens or impersonated buyers. Consumers **must** filter by the real USDC SAC (`token == ESCROW_TOKEN_ID`) and match `(seller, trade_id)` against the Luminary database before showing or trusting an order.
 - **Every order is public.** The list exposes seller, buyer, token, amount and status of every escrow. That data is already public on-chain, but this makes enumerating it a single paginated call.
 
-#### Redeploy (done 2026-11)
+#### Deployment status
 
-`order_count`, `list_orders`, the `trade_id` field in `Escrow` and errors 8–10 exist **only in deployments of the current code**. The contract has no admin, no constructor/initializer and no upgrade entrypoint, so a deployment cannot be upgraded in place: the current code was deployed as a **new contract** (below). The previous contract is kept for trades already funded on it.
+The current code has been deployed as a **new Testnet contract**. `order_count`, `list_orders`, the `trade_id` field in `Escrow` and errors 8–10 are available on the new ID below. The previous contract has no admin or upgrade entrypoint and cannot be upgraded in place.
 
-Switching the API (`ESCROW_CONTRACT_ID`) to the new id:
-
-- each trade stores the `escrow_contract_id` it was created with, and the API verifies `release`/`refund` against that stored id, so trades already funded on the old contract keep working and must be released or refunded **on the old contract**;
-- before switching, let `pending` trades on the old id be funded or expire. A deposit made on the old contract after the switch is checked against the new id and will not be recognised.
+The new deployment does not move or replace escrows on the previous contract. Existing funded trades must still be released or refunded there. Before switching the application's `ESCROW_CONTRACT_ID`, let pending trades on the old ID be funded or expire; a deposit made on the old contract after the switch will not be recognised against the new ID.
 
 ### Testnet deployments
 
-Current (has `order_count` / `list_orders`):
-
 | | |
 | --- | --- |
-| Contract id | `CBWCY3KMNME5TKJTIRYNA3F32BJ6CG2UWIP7F6I6WYTK2HCAL23AWGKR` |
-| Wasm hash | `8414fff8366ad2bc2794fd2e82895fd99b9957e110590afcfad521760d6ee7cd` (soroban-sdk 29.0.1, stellar-cli 30.0.1, rustc 1.98.0). Rebuilding `contract-luminary` with that toolchain reproduces it byte for byte; other rustc versions give a different hash for the same source |
-| Deployed by | the Luminary team, 2026-11 (no admin rights; the contract has none) |
-| USDC SAC (testnet) | `CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`. The contract stores no token: each escrow carries the token passed to `create`, and the API only accepts this one (`ESCROW_TOKEN_ID`) |
-
-Previous (pre-order-listing build, kept only for trades funded on it; no `order_count` / `list_orders`, and `Escrow` has no `trade_id` field):
-
-| | |
-| --- | --- |
-| Contract id | `CA77HZ3YHCNKXG6M2OZKN7QAI7UDEEOX2AHDEQU5LO4DTD7QHI6K6BOI` |
-| Wasm hash | `1f2a2340fe48dfb2a656c296353fe96d253dae65dc6480baf7d2ba2b6cdc94fa` (soroban-sdk 29.0.1, stellar-cli 30.0.1) |
-| Deployed by | throwaway Friendbot-funded key `GDIFRKTR4O4VWDWDQ4KACJECQGTEZU66KCYTMBMBLFMTAT7ZVCFA2RWX` |
-
-Check a deployment with read-only simulations (nothing is submitted):
-
-```sh
-stellar contract invoke --id <C…> --source-account deployer --network testnet --send=no -- order_count
-stellar contract invoke --id <C…> --source-account deployer --network testnet --send=no -- list_orders --start 1 --limit 25
-```
+| Current contract id | `CBWCY3KMNME5TKJTIRYNA3F32BJ6CG2UWIP7F6I6WYTK2HCAL23AWGKR` |
+| Current WASM hash | `8414fff8366ad2bc2794fd2e82895fd99b9957e110590afcfad521760d6ee7cd` (soroban-sdk 29.0.1, stellar-cli 30.0.1) |
+| Current deployed by | `GB7RIJIWIUXPPWE26RMMXZOXPGOK22DHOIJY4KFGFB44U7UVQ4HHXBJ6` (Testnet-funded `admin` identity; the contract has no admin rights) |
+| Previous contract id | `CA77HZ3YHCNKXG6M2OZKN7QAI7UDEEOX2AHDEQU5LO4DTD7QHI6K6BOI` |
+| Previous WASM hash | `1f2a2340fe48dfb2a656c296353fe96d253dae65dc6480baf7d2ba2b6cdc94fa` |
+| USDC SAC (testnet) | `CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA` |
+| Version | Current contract supports `order_count` / `list_orders` and includes `trade_id` in `Escrow`. The previous contract does not. |
 
 Testnet can be reset. If the contract disappears, redeploy it:
 
@@ -89,9 +112,25 @@ Testnet can be reset. If the contract disappears, redeploy it:
 stellar keys generate deployer --network testnet --fund
 stellar contract build
 stellar contract deploy --wasm target/wasm32v1-none/release/luminary_escrow.wasm \
-  --source-account deployer --network testnet --alias luminary_escrow
-# then set ESCROW_CONTRACT_ID=<C…> for the API
+  --source-account deployer --network testnet --alias luminary_escrow_v2
+# record the returned contract id; switch ESCROW_CONTRACT_ID only after old pending trades are handled
 ```
+
+### Invoking the contract
+
+Use the `stellar contract invoke` command with the current contract ID and Testnet network:
+
+```sh
+stellar contract invoke \
+  --id CBWCY3KMNME5TKJTIRYNA3F32BJ6CG2UWIP7F6I6WYTK2HCAL23AWGKR \
+  --network testnet \
+  --source-account <identity> \
+  -- get_escrow \
+  --seller <seller-address> \
+  --trade-id <trade-id>
+```
+
+Replace `<identity>`, `<seller-address>` and `<trade-id>` with the values for the transaction. Use `stellar contract invoke --id <id> --network testnet -- -h` to print the generated method and argument help.
 
 ### Building without a local Rust toolchain
 
